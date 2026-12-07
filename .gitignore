@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.cache/
+.env
+.env.*
+!.env.example
+data/
+artifacts/
+.ipynb_checkpoints/
+dewey-downloads/
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp/
+.DS_Store
+class-instructions/
