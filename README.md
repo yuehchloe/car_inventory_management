@@ -1,19 +1,24 @@
-# Car inventory management
+# Car Inventory Management (SI 670 final project)
 
-Predict whether a used-vehicle listing took more than 60 active days to reach a recorded inferred sale.
+Team Human Stupidity: Chloe Yueh, Min-Yi Chen, Xin Jie Zhuo
 
-- [`notebooks/01_data_preparation.ipynb`](notebooks/01_data_preparation.ipynb): data sample, cleaning, label, market and dealer features, time-based split.
-- [`notebooks/02_models.ipynb`](notebooks/02_models.ipynb): baselines (majority class, price-to-market rule), logistic regression, Bernoulli Naive Bayes, kNN, random forest, LightGBM, target-encoding comparison, market-feature ablation, success-criteria check and figures.
+We try to predict, at the time a used car is listed, if it will stay on the market for more than 60 days. We use the MarketCheck Auto Sales Data from Dewey.
 
-The SQL for each data step is in `scripts/auto_sales_pipeline.py` (one function per step). The notebooks call these steps and show the results.
+## Files
 
-The code and saved notebook results are public. Running the analysis requires either access to the private team dataset or your own licensed Dewey export.
+- `notebooks/01_data_preparation.ipynb`: sample, cleaning, label, market and dealer features, time split
+- `notebooks/02_models.ipynb`: baselines (majority class, price-to-market rule), logistic regression, Bernoulli Naive Bayes, kNN, random forest, LightGBM, target encoding test, ablation of the market features, success criteria and figures
+- `scripts/auto_sales_pipeline.py`: the SQL (DuckDB) for each data step, one function per step. The notebooks call these functions.
+- `scripts/inspect_dewey_api.py`: looks at the Dewey API (file list, schema)
+- `tests/`: small tests with fake data
 
-## Quick start
+Our code and notebooks are public, but the data is not (Dewey license). To run everything you need access to our private data repo, or your own Dewey export.
 
-### 1. Install the environment
+## How to run
 
-Use **Python 3.13**. Run these commands on macOS/Linux:
+### 1. Set up Python
+
+We used Python 3.13. On Mac/Linux:
 
 ```bash
 git clone https://github.com/yuehchloe/car_inventory_management.git
@@ -25,105 +30,107 @@ python -m pip install -r requirements.txt
 
 ### 2. Get the data
 
-**Authorized team members:** clone the private data repository into `data/`:
+**Our team:** clone the private data repo into `data/`:
 
 ```bash
 git clone https://github.com/yuehchloe/car_inventory_data.git data
 ```
 
-Your GitHub account needs access to that repository. If `data/` already contains the complete team dataset, skip this command. The notebook reuses the frozen cache without calling Dewey or requiring an API key.
+Your GitHub account needs access to it. With this data, the notebooks use the saved files and don't call Dewey, so you don't need an API key.
 
-**Other researchers:** obtain your own licensed [Dewey Auto Sales Data export](https://app.deweydata.io/data/marketcheck/compass-automotive?datasetSlug=marketcheck-compass-detailed-auto-sales-data), using the filters below. Then:
+**Other people:** get your own [Dewey Auto Sales Data export](https://app.deweydata.io/data/marketcheck/compass-automotive?datasetSlug=marketcheck-compass-detailed-auto-sales-data) with the filters in "About the data" below. Then:
 
-1. Copy `.env.example` to `.env` and enter your own `DEWEY_API_KEY`.
-2. In `settings()` in `scripts/auto_sales_pipeline.py`, set `dataset_id` (Auto Sales) and `inventory_dataset_id` (Auto Inventory) to the IDs from your export's Bulk API URLs (the last part of the URL).
-3. Run notebook 01 with internet access. It creates a monthly sample cache and resumes completed months after an interruption. A fresh export may differ from the frozen team snapshot.
+1. Copy `.env.example` to `.env` and put your own `DEWEY_API_KEY` in it.
+2. In `settings()` in `scripts/auto_sales_pipeline.py`, set `dataset_id` (Auto Sales) and `inventory_dataset_id` (Auto Inventory) to the IDs of your export (the last part of the Bulk API URL).
+3. Run notebook 01 with internet. It downloads the sample month by month and can continue if it stops. A new export may be a bit different from our data.
 
-Keep credentials in `.env`; it is excluded from Git.
+Don't put your key anywhere except `.env` (it is in `.gitignore`).
 
 ### 3. Build the market features (once, in the terminal)
 
-The market and dealer features need the **full** Auto Sales export, not only the 0.5% sample (with the sample, most "same state + same model in the last 3 months" groups have 0-2 cars). This step needs the API key in `.env` and reads about 18.5 GB (only 10 columns), so the first run takes a while. Finished months are cached in `data/cache/auto_sales_market/` and reused.
+The market and dealer features need the **full** Auto Sales export, not only our 0.5% sample. With only the sample, most "same state + same model in the last 3 months" groups have 0 to 2 cars. This step needs the API key and reads about 18.5 GB (only 10 columns), so the first run is slow. Finished months are saved in `data/cache/auto_sales_market/` and reused.
 
 ```bash
 python scripts/auto_sales_pipeline.py market
 ```
 
-Optional check of the supply feature against one day of the Auto Inventory export (about 470 MB):
+Optional: check our supply feature against one day of the Auto Inventory export (about 470 MB):
 
 ```bash
 python scripts/auto_sales_pipeline.py inventory-check --day 2024-06-12
 ```
 
+If you only cloned our data repo, you can skip this step. `market_features.parquet` in `data/processed/` is enough to run both notebooks.
+
 ### 4. Run the notebooks
 
-Open the notebooks in a Jupyter-compatible editor, select the project's `.venv/bin/python` kernel, choose **Run All**, and **save**. Run `01_data_preparation.ipynb` first, then `02_models.ipynb`.
+Run `01_data_preparation.ipynb` first, then `02_models.ipynb`. In VS Code or Jupyter, pick the `.venv/bin/python` kernel, click **Run All**, then save.
 
-To use JupyterLab in your browser, run this inside the activated environment:
+For JupyterLab in the browser:
 
 ```bash
 python -m pip install jupyterlab
 python -m jupyter lab notebooks/
 ```
 
-Settings (dates, sample size, lag, file locations) are in `settings()` in `scripts/auto_sales_pipeline.py` and are shown at the top of notebook 01.
+The settings (dates, sample size, lag, folders) are in `settings()` in `scripts/auto_sales_pipeline.py`, and notebook 01 shows them at the top.
 
-## Data used
-
-The source is **MarketCheck Auto Sales Data**, distributed through Dewey. Each record represents an inferred vehicle sale. The export is restricted to:
-
-| Filter | Value |
-| --- | --- |
-| Country | **US only** (`COUNTRY = 'US'`) |
-| Opportunity/listing start date | **On or after January 1, 2020** (`OPPORTUNITY_START_DATE >= '2020-01-01'`) |
-
-The date filter applies to the listing start, not the recorded sale date. Cleaning retains used vehicles and creates `target = 1` when `DOM_ACTIVE > 60`, otherwise `0`. Invalid durations and contradictory-label episodes are excluded.
-
-Column meanings come from the provider's data dictionary (`MC_Compass_Academic_Data_Feed_Dictionary_Support.xlsx`): `FIRST_LISTED_PRICE` is the first listed price (used), `PRICE` is the last listed price before the car left the market (not used, it would leak the outcome), `WEBSITE_ID` is one dealer location (used only to build dealer history), and sale records arrive about 8 days after the sale (our reporting lag).
-
-The team release uses a deterministic **0.5% VIN sample** across the 2020-onward export, frozen through **November 13, 2026**. It contains **1,089,963 sampled source records**. The number of cleaned labeled episodes is in `cleaning_report.json` (about 637,000; it changes a little with the 8-day lag).
-
-The market features use all VINs (not the sample) from the same export and the same end date, but only the sample rows get features. See notebook 01, Step 2, for the definitions.
-
-Models use up to 200,000 training rows, 50,000 validation rows, and 50,000 test rows. Splits follow listing dates: training January 2020–October 2023, validation January–October 2024, and test January–December 2025. A label counts as available on listing date + 61 days + 8-day lag (by day 61 we know if the car is still unsold), and it must be available before the next period starts. VINs do not overlap across splits. Preprocessing is inside each scikit-learn `Pipeline`, so it is fitted on training data only; settings and decision thresholds are selected on validation data (the price-to-market rule threshold is chosen on training data, as in our proposal).
-
-Results apply to **observed inferred sales**. Vehicles without recorded sales are absent from this dataset. Notebook 01 documents the reporting lag and the feature-timing limits.
-
-## Data and output locations
-
-All paths are relative to the project folder. Cloning the private repository into `data/` creates the expected layout.
-
-| Location | Contents |
-| --- | --- |
-| `data/metadata/` | API inspection reports (`python scripts/inspect_dewey_api.py --schema`) |
-| `data/cache/auto_sales_2020_onward/` | Monthly sampled source Parquet files and the frozen source manifest (~38 MB) |
-| `data/cache/auto_sales_market/` | Monthly files with 10 columns of the full export, used only for market features. **Large; keep it local, do not push it to GitHub.** |
-| `data/processed/chloe_2020_onward/` | `clean_labeled.parquet`, `market_features.parquet`, `train.parquet`, `validation.parquet`, `test.parquet`, `split_assignments.parquet`, `cleaning_report.json`, `market_features_report.json`, and `inventory_supply_check.csv` if the check was run |
-| `data/release.json` | Inventory and SHA-256 checksums for the shared data release |
-| `notebooks/01_data_preparation.ipynb` | Data steps with checks and the days-on-market histogram |
-| `notebooks/02_models.ipynb` | All models, comparison table, success criteria and figures |
-| `artifacts/chloe_2020_onward/` | `metrics_all_models.csv`, `validation_search.csv`, `ablation_market_features.csv`, `final_model.joblib`, status JSON, and `.png` figures |
-
-Use the same private-data release and split assignments when comparing teammates' models. Select predictors with `FEATURES` in `scripts/auto_sales_pipeline.py` (also `feature_columns` in `cleaning_report.json`); the tables keep outcome and identifier columns for auditing.
-
-Teammates who only clone the private data repository do not need the large market cache: `market_features.parquet` in `data/processed/` is enough to run both notebooks.
-
-The public repository ignores `data/`, `artifacts/`, `.env`, and the virtual environment. The private data repository contains the sample and processed tables. Trained models and generated output files remain local in `artifacts/`; aggregate results are also saved in the public notebook.
-
-## Tests
-
-From the project folder, with the environment activated:
+### Tests
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-## Code notes
+## About the data
 
-- Model code (notebook 02) follows the scikit-learn style from the SI 670 labs: a `Pipeline` with a `ColumnTransformer`, a `for` loop over hyperparameters scored on the validation set, and `predict_proba`.
-- Data steps use DuckDB SQL, so the multi-GB export never has to fit in pandas.
-- LightGBM is the boosting library named in our proposal.
+Source: **MarketCheck Auto Sales Data** from Dewey. Each row is one sale (MarketCheck calls it an inferred sale: the listing was gone for 7 days). Our export uses these filters:
 
-## Data source citation
+| Filter | Value |
+| --- | --- |
+| Country | US only (`COUNTRY = 'US'`) |
+| Listing start date | on or after Jan 1, 2020 (`OPPORTUNITY_START_DATE >= '2020-01-01'`) |
 
-MarketCheck. (2026). Auto Sales Data [Data set]. Dewey Data. [https://doi.org/10.82551/KB9H-8C46](https://doi.org/10.82551/KB9H-8C46).
+The date filter is on the listing start, not the sale date. In cleaning we keep used cars and set `target = 1` when `DOM_ACTIVE > 60`, else `0`. Rows with a bad duration or two different labels for the same listing are dropped. `STATE` had some full names and junk values in about 0.3% of rows, which we changed to 2-letter codes.
+
+What some columns mean (from the provider's data dictionary, `MC_Compass_Academic_Data_Feed_Dictionary_Support.xlsx`):
+
+- `FIRST_LISTED_PRICE`: the first listed price. We use it.
+- `PRICE`: the last listed price before the car left the market. We don't use it, it would leak the answer.
+- `WEBSITE_ID`: one dealer website (usually one dealer, but a few are big online sellers). Only used to build the dealer history features.
+- Sales show up in the data about 8 days after the sale, so we use an 8-day lag.
+
+Our sample is 1 in 200 VINs (0.5%) from the 2020-onward export, with data up to **Nov 13, 2026**. It has **1,089,963** rows before cleaning and about 637,000 after (the exact number is in `cleaning_report.json`). The market features use all VINs from the same export and the same end date, but only the sample rows get features (see notebook 01, Step 2).
+
+Models use at most 200,000 train rows, 50,000 validation rows and 50,000 test rows. We split by listing date:
+
+| Split | Listings from | Label must be known before |
+| --- | --- | --- |
+| Train | Jan 2020 to Oct 2023 | Jan 2024 |
+| Validation | Jan to Oct 2024 | Jan 2025 |
+| Test | Jan to Dec 2025 | end of our data |
+
+A label is known at listing date + 61 days + 8 days of lag (on day 61 we know if the car is still unsold). A VIN is only in one split. All preprocessing is inside scikit-learn `Pipeline`s, so it is fit on training data only. Hyperparameters and thresholds are picked on validation (the price-to-market rule threshold is picked on training, like in our proposal).
+
+**Limit:** the Sales file only has cars that sold, so our results are only about cars that were sold in the end. Cars that never sold are not in the data.
+
+## Where the files are
+
+All paths are from the project folder. Cloning our private data repo into `data/` gives this layout.
+
+| Folder / file | What is in it |
+| --- | --- |
+| `data/metadata/` | API reports (`python scripts/inspect_dewey_api.py --schema`) |
+| `data/cache/auto_sales_2020_onward/` | the monthly sample files and their manifest (~38 MB) |
+| `data/cache/auto_sales_market/` | monthly files with 10 columns of the full export, only for the market features. Big, keep it on your computer, don't push it to GitHub. |
+| `data/processed/chloe_2020_onward/` | `clean_labeled.parquet`, `market_features.parquet`, `train/validation/test.parquet`, `split_assignments.parquet`, `cleaning_report.json`, `market_features_report.json`, and `inventory_supply_check.csv` if you ran the check |
+| `data/release.json` | list of the shared data files with SHA-256 checksums |
+| `artifacts/chloe_2020_onward/` | `metrics_all_models.csv`, `validation_search.csv`, `ablation_market_features.csv`, `final_model.joblib`, `run_status.json` and the `.png` figures |
+
+When teammates compare models, use the same data files and splits. The model features are in `FEATURES` in `scripts/auto_sales_pipeline.py` (also `feature_columns` in `cleaning_report.json`). The tables also keep the outcome and ID columns so we can check things, but they are not features.
+
+The public repo ignores `data/`, `artifacts/`, `.env` and `.venv`. The private data repo has the sample and the processed tables. Trained models and figures stay local in `artifacts/`, and the main results are also saved in the notebooks.
+
+
+## Data source
+
+MarketCheck. (2026). Auto Sales Data [Data set]. Dewey Data. https://doi.org/10.82551/KB9H-8C46

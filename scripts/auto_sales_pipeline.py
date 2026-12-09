@@ -122,6 +122,47 @@ def literal(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+# STATE is messy in a small number of rows (about 0.3%): full names (TEXAS),
+# "TEXAS TX", "OF GEORGIA", "FLINT, MI", "FL.", and some junk (HONDA, PARAGUAY).
+# We turn everything into the 2-letter code, so one state is one category.
+STATE_CODES = {
+    "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR", "CALIFORNIA": "CA",
+    "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE", "DISTRICT OF COLUMBIA": "DC",
+    "FLORIDA": "FL", "GEORGIA": "GA", "HAWAII": "HI", "IDAHO": "ID", "ILLINOIS": "IL",
+    "INDIANA": "IN", "IOWA": "IA", "KANSAS": "KS", "KENTUCKY": "KY", "LOUISIANA": "LA",
+    "MAINE": "ME", "MARYLAND": "MD", "MASSACHUSETTS": "MA", "MICHIGAN": "MI", "MINNESOTA": "MN",
+    "MISSISSIPPI": "MS", "MISSOURI": "MO", "MONTANA": "MT", "NEBRASKA": "NE", "NEVADA": "NV",
+    "NEW HAMPSHIRE": "NH", "NEW JERSEY": "NJ", "NEW MEXICO": "NM", "NEW YORK": "NY",
+    "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND", "OHIO": "OH", "OKLAHOMA": "OK", "OREGON": "OR",
+    "PENNSYLVANIA": "PA", "PUERTO RICO": "PR", "RHODE ISLAND": "RI", "SOUTH CAROLINA": "SC",
+    "SOUTH DAKOTA": "SD", "TENNESSEE": "TN", "TEXAS": "TX", "UTAH": "UT", "VERMONT": "VT",
+    "VIRGINIA": "VA", "WASHINGTON": "WA", "WEST VIRGINIA": "WV", "WISCONSIN": "WI", "WYOMING": "WY",
+}
+
+
+def clean_state(column):
+    """SQL that turns one STATE value into a 2-letter code (or __MISSING__ / __OTHER__)."""
+    value = f"upper(trim(replace({column}, '.', '')))"         # "fl." -> "FL"
+    no_of = f"regexp_replace({value}, '^OF ', '')"             # "OF GEORGIA" -> "GEORGIA"
+    last_word = f"regexp_extract({value}, '([A-Z]+)$', 1)"     # "FLINT, MI" -> "MI"
+    codes = ", ".join(literal(c) for c in sorted(set(STATE_CODES.values())))
+    names = " ".join(f"WHEN {literal(n)} THEN {literal(c)}" for n, c in STATE_CODES.items())
+    from_name = f"CASE {no_of} {names} END"
+    return f"""CASE
+        WHEN {value} IS NULL OR {value} = '' THEN '__MISSING__'
+        WHEN {value} IN ({codes}) THEN {value}
+        WHEN {from_name} IS NOT NULL THEN {from_name}
+        WHEN {last_word} IN ({codes}) THEN {last_word}
+        ELSE '__OTHER__' END"""
+
+
+def clean_category(column, name):
+    """SQL for one category column: upper case, empty -> __MISSING__ (STATE gets clean_state)."""
+    if name == "STATE":
+        return f"{clean_state(column)} AS {name}"
+    return f"coalesce(nullif(upper(trim({column})),''),'__MISSING__') AS {name}"
+
+
 def save_json(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -364,10 +405,7 @@ def clean_listings(config, source_manifest):
         ).fetchall()[0][0]
         # An episode with contradictory labels is excluded. Otherwise the earliest
         # inferred sale is retained; ties use a stable row-content digest.
-        cats = ", ".join(
-            f"coalesce(nullif(upper(trim(e.{c})),''),'__MISSING__') AS {c}"
-            for c in CATEGORICAL
-        )
+        cats = ", ".join(clean_category(f"e.{c}", c) for c in CATEGORICAL)
         query = f"""WITH unique_episodes AS (
             SELECT e.* FROM eligible e JOIN episode_counts g USING(PSEUDO_VIN,WEBSITE_ID,OPPORTUNITY_START_DATE)
             WHERE g.label_values=1
@@ -744,10 +782,7 @@ def market_view(con, config):
             "No market cache. Run `python scripts/auto_sales_pipeline.py market` first."
         )
     file_list = "[" + ", ".join(literal(f) for f in files) + "]"
-    cats = ", ".join(
-        f"coalesce(nullif(upper(trim({c})),''),'__MISSING__') AS {c}"
-        for c in ("MAKE", "MODEL", "STATE", "BODY_TYPE")
-    )
+    cats = ", ".join(clean_category(c, c) for c in ("MAKE", "MODEL", "STATE", "BODY_TYPE"))
     con.sql(f"""CREATE OR REPLACE VIEW market AS SELECT
         {cats}, WEBSITE_ID,
         CAST(OPPORTUNITY_START_DATE AS DATE) AS start_date,
@@ -903,9 +938,7 @@ def inventory_supply_check(config, day, progress=print):
     if not files:
         raise SourceUnavailable(f"No Inventory files found for {day}.")
     progress(f"Reading {len(files)} Inventory file(s) for {day} ...")
-    cats = ", ".join(
-        f"coalesce(nullif(upper(trim({c})),''),'__MISSING__') AS {c}" for c in ("STATE", "BODY_TYPE")
-    )
+    cats = ", ".join(clean_category(c, c) for c in ("STATE", "BODY_TYPE"))
     with connection(config) as con:
         con.install_extension("httpfs")
         con.load_extension("httpfs")

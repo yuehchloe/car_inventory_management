@@ -178,5 +178,17 @@ class MetricTests(unittest.TestCase):
         self.assertTrue(0<=scores['brier_score']<=1)
 
 
+class StateNameTests(unittest.TestCase):
+    def test_state_names_become_codes(self):
+        values = [" Texas ", "TX", "tx", "TEXAS TX", "OF GEORGIA", "Flint, MI", "FL.",
+                  "OF NEW IA", "HONDA", "AA", "", None]
+        expected = ["TX", "TX", "TX", "TX", "GA", "MI", "FL",
+                    "IA", "__OTHER__", "__OTHER__", "__MISSING__", "__MISSING__"]
+        with duckdb.connect() as con:
+            con.register("t", pd.DataFrame({"s": values}))
+            df = con.sql("SELECT " + wf.clean_category("s", "STATE") + " FROM t").df()
+        self.assertEqual(list(df.STATE), expected)
+
+
 if __name__=='__main__':
     unittest.main()
