@@ -5,6 +5,11 @@ The models themselves are in notebooks/02_models.ipynb.
 Command line (long downloads, run once):
     python scripts/auto_sales_pipeline.py market
     python scripts/auto_sales_pipeline.py inventory-check --day 2024-06-12
+
+Offline (uses the frozen sample and market_features.parquet, no API key):
+    python scripts/auto_sales_pipeline.py status    # are the processed files current?
+    python scripts/auto_sales_pipeline.py rebuild   # remake clean_labeled + splits after a settings change
+    python scripts/auto_sales_pipeline.py release --release-id NAME --change "..."   # write data/release.json
 """
 
 from collections import defaultdict
@@ -66,7 +71,29 @@ NUMERIC = (
     + MARKET_FEATURES
     + DEALER_FEATURES
 )
-FEATURES = NUMERIC + CATEGORICAL + ["listing_month"]
+# every model gets the listing month as a category (in addition to month_sin / month_cos)
+MODEL_CATEGORICAL = CATEGORICAL + ["listing_month"]
+FEATURES = NUMERIC + MODEL_CATEGORICAL
+
+# Files in data/processed/<run>/ that the release and cleaning_report.json describe.
+# A fixed list, so stray copies (for example "train 2.parquet") are never hashed.
+RELEASE_FILES = [
+    "clean_labeled.parquet",
+    "market_features.parquet",
+    "split_assignments.parquet",
+    "train.parquet",
+    "validation.parquet",
+    "test.parquet",
+]
+# Settings that change the processed files. If one differs from the saved report,
+# the processed files are out of date and must be rebuilt.
+DATA_SETTINGS = [
+    "dataset_id", "seed", "sample_modulus", "sample_bucket", "source_start",
+    "reporting_lag_days", "train_start", "train_end", "validation_start", "validation_end",
+    "test_start", "test_end", "train_limit", "validation_limit", "test_limit",
+    "market_months", "min_comparables", "min_price", "max_price",
+    "min_price_to_market", "max_price_to_market", "price_to_market_above_max",
+]
 
 INVENTORY_ID = "prj_y7dnpo87__cdst_dm393tyucbmncu9p"
 # columns kept from the full (not sampled) sales export, only for market features
@@ -81,6 +108,10 @@ MARKET_COLUMNS = [
     "MODEL",
     "STATE",
     "BODY_TYPE",
+    # TRIM (for example V6 vs GT500) so that the market price compares the same version;
+    # PSEUDO_VIN only to look up the trim of our sampled cars (the frozen sample has no TRIM)
+    "TRIM",
+    "PSEUDO_VIN",
 ]
 
 
@@ -99,7 +130,12 @@ def settings(root):
         "source_start": "2020-01-01",
         # data dictionary: a sale shows up in the file about 8 days after it happens
         "reporting_lag_days": 8,
-        "train_start": "2020-01-01",
+        # The export only has listings that started in 2020 or later, so the market and
+        # dealer features have no history at the start: in Jan 2020 every dealer feature
+        # and price_to_market is missing, and until about June 2020 the dealer slow rate is
+        # close to 0 (only cars listed since Jan 1 can have sold, so few can have DOM > 60)
+        # and local supply misses cars listed in 2019. Training starts after this warm-up.
+        "train_start": "2020-07-01",
         "train_end": "2023-11-01",
         "validation_start": "2024-01-01",
         "validation_end": "2024-11-01",
@@ -111,6 +147,23 @@ def settings(root):
         "inventory_dataset_id": INVENTORY_ID,
         "market_months": 3,
         "min_comparables": 3,
+        # First listed prices outside this range are treated as missing (data errors such as
+        # down payments; real exotic cars go up to about $1.1M in our data).
+        "min_price": 1000,
+        "max_price": 2000000,
+        # price_to_market = first price / median price of the same make, model, year and trim.
+        # Outside 1/4 to 4 both price features become missing. These are rule-of-thumb bounds
+        # (a typo of one digit gives about 10x or 1/10; real differences for the same car are
+        # mostly within 0.5 to 2). A hand check of 50 random cars per group (notebook 02, Extra 3)
+        # found 30 of 50 data errors below 1/4 (a $1,250 2023 Wrangler; the rest are mostly
+        # real cheap old cars), all repeated-digit placeholders ($99,999) and 43 of 50 errors
+        # among the other cars above 4 (mostly the mileage typed as price). Validation AP
+        # changes by at most 0.001 between rule variants.
+        # "clip" instead of "missing" keeps cars above 4 with the ratio clipped to 4 (only
+        # placeholders become missing).
+        "min_price_to_market": 0.25,
+        "max_price_to_market": 4.0,
+        "price_to_market_above_max": "missing",
         "cache_dir": str(root / "data/cache/auto_sales_2020_onward"),
         "market_cache_dir": str(root / "data/cache/auto_sales_market"),
         "processed_dir": str(root / "data/processed/chloe_2020_onward"),
@@ -174,6 +227,98 @@ def save_json(path, payload):
 def sha256(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def release_checksums(output):
+    """SHA-256 of the release files that exist (fixed list, see RELEASE_FILES)."""
+    output = Path(output)
+    return {name: sha256(output / name) for name in RELEASE_FILES if (output / name).is_file()}
+
+
+def portable_config(config):
+    """Settings for the saved report: folders relative to the project, no local path."""
+    root = config["root"]
+    return {
+        key: (str(value).replace(root, ".") if isinstance(value, str) else value)
+        for key, value in config.items()
+        if key != "root"
+    }
+
+
+def release_status(config):
+    """Check whether the processed files can be used as they are.
+
+    exists:  all release files and cleaning_report.json are there
+    current: they were made with the current settings and their checksums match
+             cleaning_report.json (so nothing was changed or rebuilt by hand)
+    """
+    output = Path(config["processed_dir"])
+    report_path = output / "cleaning_report.json"
+    missing = [n for n in RELEASE_FILES if not (output / n).is_file()]
+    if missing or not report_path.is_file():
+        return {"exists": False, "current": False,
+                "problems": [f"missing: {', '.join(missing) or 'cleaning_report.json'}"]}
+    report = json.loads(report_path.read_text())
+    problems = []
+    if report.get("status") != "cleaned and split":
+        problems.append(f"report status is {report.get('status')!r}, not 'cleaned and split'")
+    saved = report.get("config", {})
+    for key in DATA_SETTINGS:
+        if saved.get(key) != config[key]:
+            problems.append(f"setting {key}: files made with {saved.get(key)!r}, now {config[key]!r}")
+    saved_files = report.get("files", {})
+    for name, digest in release_checksums(output).items():
+        if saved_files.get(name) != digest:
+            problems.append(f"{name}: checksum differs from cleaning_report.json")
+    return {"exists": True, "current": not problems, "problems": problems, "report": report}
+
+
+def release_file_list(data_root, config):
+    """Data files that belong to the shared release (paths relative to the data folder)."""
+    data_root = Path(data_root)
+    cache = Path(config["cache_dir"])
+    processed = Path(config["processed_dir"])
+    files = [cache / "manifest.json", *sorted(cache.glob("sample_*.parquet"))]
+    files += [processed / name for name in RELEASE_FILES]
+    files += [processed / name for name in ("cleaning_report.json", "market_features_report.json",
+                                            "inventory_supply_check.csv")]
+    return [f.relative_to(data_root).as_posix() for f in files if f.is_file()]
+
+
+def write_release(config, release_id, changes):
+    """Write data/release.json from the files on disk, so it always matches them.
+
+    Refuses to run if the processed files are not current (see release_status).
+    Fields that describe the repositories are kept from the previous release.json.
+    """
+    status = release_status(config)
+    if not status["current"]:
+        raise ValueError("Processed files are not current, rebuild first:\n - " + "\n - ".join(status["problems"]))
+    data_root = Path(config["root"]) / "data"
+    path = data_root / "release.json"
+    previous = json.loads(path.read_text()) if path.is_file() else {}
+    report = status["report"]
+    manifest = json.loads((Path(config["cache_dir"]) / "manifest.json").read_text())
+    files = [{"path": p, "bytes": (data_root / p).stat().st_size, "sha256": sha256(data_root / p)}
+             for p in release_file_list(data_root, config)]
+    release = {
+        "release_id": release_id,
+        "previous_release_id": previous.get("release_id"),
+        "changes": changes,
+        **{k: previous[k] for k in ("intended_repository", "intended_visibility", "public_code_repository")
+           if k in previous},
+        "snapshot_status_date": manifest["snapshot_status_date"],
+        "sampling": manifest["sampling"],
+        "sampled_source_rows": sum(m["rows"] for m in manifest["months"].values()),
+        "cleaned_labeled_rows": report["cleaning_audit"][-1]["rows_remaining"],
+        "data_settings": {k: config[k] for k in DATA_SETTINGS},
+        "split_summary": report["split_summary"],
+        "price_rule_counts": report.get("price_rule_counts"),
+        "total_data_bytes": sum(f["bytes"] for f in files),
+        "files": files,
+    }
+    save_json(path, release)
+    return release
 
 
 def connection(config):
@@ -406,6 +551,10 @@ def clean_listings(config, source_manifest):
         # An episode with contradictory labels is excluded. Otherwise the earliest
         # inferred sale is retained; ties use a stable row-content digest.
         cats = ", ".join(clean_category(f"e.{c}", c) for c in CATEGORICAL)
+        good_price = (
+            f"isfinite(FIRST_LISTED_PRICE) AND FIRST_LISTED_PRICE >= {float(config['min_price'])} "
+            f"AND FIRST_LISTED_PRICE <= {float(config['max_price'])}"
+        )
         query = f"""WITH unique_episodes AS (
             SELECT e.* FROM eligible e JOIN episode_counts g USING(PSEUDO_VIN,WEBSITE_ID,OPPORTUNITY_START_DATE)
             WHERE g.label_values=1
@@ -416,10 +565,8 @@ def clean_listings(config, source_manifest):
             PSEUDO_VIN, WEBSITE_ID, OPPORTUNITY_START_DATE, STATUS_CHANGE_DATE,
             OPPORTUNITY_START_DATE + INTERVAL 61 DAY + INTERVAL {lag} DAY AS label_available_date,
             CAST(DOM_ACTIVE AS BIGINT) AS DOM_ACTIVE, target,
-            CASE WHEN isfinite(FIRST_LISTED_PRICE) AND FIRST_LISTED_PRICE>0
-                 THEN FIRST_LISTED_PRICE ELSE NULL END AS first_listed_price,
-            CASE WHEN isfinite(FIRST_LISTED_PRICE) AND FIRST_LISTED_PRICE>0
-                 THEN ln(1+FIRST_LISTED_PRICE) ELSE NULL END AS log_first_price,
+            CASE WHEN {good_price} THEN FIRST_LISTED_PRICE ELSE NULL END AS first_listed_price,
+            CASE WHEN {good_price} THEN ln(1+FIRST_LISTED_PRICE) ELSE NULL END AS log_first_price,
             CASE WHEN isfinite(VEHICLE_YEAR) AND VEHICLE_YEAR = floor(VEHICLE_YEAR)
                       AND VEHICLE_YEAR BETWEEN 1900 AND year(OPPORTUNITY_START_DATE)+1
                  THEN year(OPPORTUNITY_START_DATE)-VEHICLE_YEAR ELSE NULL END AS vehicle_age,
@@ -431,7 +578,8 @@ def clean_listings(config, source_manifest):
             sin(2*pi()*month(OPPORTUNITY_START_DATE)/12) AS month_sin,
             cos(2*pi()*month(OPPORTUNITY_START_DATE)/12) AS month_cos,
             {cats}
-            FROM unique_episodes e"""
+            FROM unique_episodes e
+            ORDER BY row_id"""  # fixed row order, so a rebuild gives the same file
         clean_path = output / "clean_labeled.parquet"
         con.sql(query).write_parquet(str(clean_path), compression="zstd")
         con.read_parquet(str(clean_path)).create_view("clean_labeled")
@@ -459,7 +607,7 @@ def clean_listings(config, source_manifest):
     result = {
         "status": "cleaned (splits not made yet)",
         "source_snapshot_status_date": str(asof),
-        "config": config,
+        "config": portable_config(config),
         "cleaning_audit": audit,
         "listing_year_summary": [
             {"year": int(y), "rows": n, "positive_rate": p} for y, n, p in years
@@ -484,8 +632,10 @@ def clean_listings(config, source_manifest):
             "FIRST_LISTED_PRICE is the price the first time the car was listed (data dictionary)",
             "Sales reach the file about 8 days after the sale date (data dictionary, Data Nuances #2)",
             "PRICE is the last listed price before the car left the market, so it is not a feature",
+            "Market and dealer features have no history before 2020 (the export starts with listings "
+            "from 2020), so training starts after a warm-up (train_start)",
         ],
-        "files": {p.name: sha256(p) for p in output.glob("*.parquet")},
+        "files": release_checksums(output),
     }
     save_json(output / "cleaning_report.json", result)
     return result
@@ -510,9 +660,37 @@ def make_splits(config, source_manifest):
         con.read_parquet(str(clean_path)).create_view("clean_labeled")
         con.read_parquet(str(market_path)).create_view("market_features")
         # every clean row should have one row of market features (missing values are allowed)
-        con.sql("""CREATE VIEW with_market AS
-            SELECT c.*, m.* EXCLUDE(row_id)
+        # price rule (see settings): too low -> both price features missing; too high ->
+        # placeholder prices missing, other ratios clipped (or missing, if configured)
+        lo, hi = float(config["min_price_to_market"]), float(config["max_price_to_market"])
+        above = config["price_to_market_above_max"]
+        if above not in ("clip", "missing"):
+            raise ValueError("price_to_market_above_max must be 'clip' or 'missing'")
+        digits = "CAST(CAST(first_listed_price AS BIGINT) AS VARCHAR)"
+        placeholder = (f"first_listed_price = floor(first_listed_price) AND length({digits}) >= 5 "
+                       f"AND replace({digits}, left({digits}, 1), '') = ''")
+        con.sql(f"""CREATE VIEW joined AS
+            SELECT c.*, m.* EXCLUDE(row_id), m.price_to_market AS raw_price_to_market,
+                   coalesce(m.price_to_market < {lo}, false) AS price_too_low,
+                   coalesce(m.price_to_market > {hi}, false) AS price_too_high,
+                   coalesce({placeholder}, false) AS price_placeholder
             FROM clean_labeled c LEFT JOIN market_features m USING(row_id)""")
+        con.sql(f"""CREATE VIEW flagged AS SELECT *,
+                price_too_low OR (price_too_high AND (price_placeholder OR {above == 'missing'})) AS price_outlier
+            FROM joined""")
+        con.sql(f"""CREATE VIEW with_market AS SELECT * REPLACE (
+                CASE WHEN price_outlier THEN NULL
+                     WHEN price_too_high THEN {hi} ELSE price_to_market END AS price_to_market,
+                CASE WHEN price_outlier THEN NULL ELSE log_first_price END AS log_first_price)
+            FROM flagged""")
+        price_counts = con.sql("""SELECT count(*) FILTER (price_too_low),
+                count(*) FILTER (price_too_high AND price_placeholder),
+                count(*) FILTER (price_too_high AND NOT price_outlier),
+                count(*) FILTER (price_outlier)
+            FROM flagged""").fetchall()[0]
+        price_rule_counts = dict(zip(["too_low_set_missing", "too_high_placeholder_set_missing",
+                                      "too_high_clipped", "price_features_set_missing"], price_counts))
+        price_outliers = price_counts[3]
         # Labels must already be available before the next prediction period.
         con.sql(f"""CREATE VIEW candidates AS SELECT *, CASE
             WHEN OPPORTUNITY_START_DATE >= DATE {literal(config["train_start"])}
@@ -561,18 +739,22 @@ def make_splits(config, source_manifest):
             )
         assignments = output / "split_assignments.parquet"
         con.sql(
-            "SELECT row_id,PSEUDO_VIN,OPPORTUNITY_START_DATE,label_available_date,target,split FROM disjoint_splits"
+            "SELECT row_id,PSEUDO_VIN,OPPORTUNITY_START_DATE,label_available_date,target,split FROM disjoint_splits ORDER BY row_id"
         ).write_parquet(str(assignments), compression="zstd")
         missing_market = con.sql(
             "SELECT " + ", ".join(
-                f"avg(CAST({c} IS NULL AS INTEGER)) AS {c}" for c in MARKET_FEATURES + DEALER_FEATURES
+                f"avg(CAST({c} IS NULL AS INTEGER)) AS {c}"
+                for c in ["log_first_price"] + MARKET_FEATURES + DEALER_FEATURES
             ) + " FROM with_market"
         ).df().iloc[0].to_dict()
     report["status"] = "cleaned and split"
     report["split_summary"] = split_summary
     report["VIN_overlap_rows_removed"] = overlapping_rows
+    report["price_to_market_outlier_rows"] = price_outliers
+    report["price_rule_counts"] = price_rule_counts
     report["missing_market_feature_rates"] = missing_market
-    report["files"] = {p.name: sha256(p) for p in output.glob("*.parquet")}
+    report["config"] = portable_config(config)
+    report["files"] = release_checksums(output)
     save_json(report_path, report)
     return report
 
@@ -585,6 +767,32 @@ def load_splits(config):
             path = Path(config["processed_dir"]) / f"{split}.parquet"
             result[split] = con.read_parquet(str(path)).df()
     return result
+
+
+def price_rule(frame, config, above=None, use_ratio_rule=True, low_side_only=False):
+    """The price rule of make_splits in pandas, from the raw columns of a split table.
+
+    Returns (price_to_market, log_first_price). Used by notebook 02 to compare rule variants;
+    with the default arguments it gives the same values as the split files.
+    """
+    import numpy as np
+    import pandas as pd
+
+    ratio = frame["raw_price_to_market"].astype(float)
+    price = frame["first_listed_price"].astype(float)
+    log_price = np.log1p(price)
+    if not use_ratio_rule:
+        return ratio, log_price
+    lo, hi = float(config["min_price_to_market"]), float(config["max_price_to_market"])
+    above = above or config["price_to_market_above_max"]
+    too_low = (ratio < lo).fillna(False)
+    too_high = (ratio > hi).fillna(False) & (not low_side_only)
+    whole = price.notna() & (price == np.floor(price))
+    digits = price.where(whole).astype("Int64").astype("string")
+    placeholder = (whole & digits.str.fullmatch(r"(\d)\1{4,}")).fillna(False).astype(bool)
+    outlier = too_low | (too_high & (placeholder | (above == "missing")))
+    ratio = ratio.mask(too_high, hi).mask(outlier)
+    return ratio, log_price.mask(outlier)
 
 
 def validate_splits(frames, config):
@@ -725,9 +933,15 @@ def market_source(config, snapshot_date, progress=print):
         manifest = json.loads(manifest_path.read_text())
     else:
         manifest = {"complete": False, "months": {}}
-    if manifest["complete"] and manifest.get("snapshot_status_date") == str(snapshot_date):
+    same_columns = manifest.get("columns") == MARKET_COLUMNS
+    if (manifest["complete"] and same_columns
+            and manifest.get("snapshot_status_date") == str(snapshot_date)):
         progress("Using the cached full market data.")
         return manifest
+    if not same_columns and manifest["months"]:
+        # cached months have other columns: download every month again
+        progress("The market cache has other columns than MARKET_COLUMNS; downloading all months again.")
+        manifest["months"] = {}
     manifest["complete"] = False
     manifest["snapshot_status_date"] = str(snapshot_date)
     manifest["filters"] = {"COUNTRY": "US", "INVENTORY_TYPE": "used"}
@@ -782,14 +996,22 @@ def market_view(con, config):
             "No market cache. Run `python scripts/auto_sales_pipeline.py market` first."
         )
     file_list = "[" + ", ".join(literal(f) for f in files) + "]"
-    cats = ", ".join(clean_category(c, c) for c in ("MAKE", "MODEL", "STATE", "BODY_TYPE"))
+    for f in files:
+        have = {row[0] for row in con.sql(f"DESCRIBE SELECT * FROM read_parquet({literal(f)})").fetchall()}
+        if not set(MARKET_COLUMNS) <= have:
+            raise FileNotFoundError(
+                f"{f.name} was made by an older version without {sorted(set(MARKET_COLUMNS) - have)}. "
+                "Run `python scripts/auto_sales_pipeline.py market` again."
+            )
+    cats = ", ".join(clean_category(c, c) for c in ("MAKE", "MODEL", "STATE", "BODY_TYPE", "TRIM"))
     con.sql(f"""CREATE OR REPLACE VIEW market AS SELECT
-        {cats}, WEBSITE_ID,
+        {cats}, WEBSITE_ID, PSEUDO_VIN,
         CAST(OPPORTUNITY_START_DATE AS DATE) AS start_date,
         CAST(STATUS_CHANGE_DATE AS DATE) AS sold_date,
         CAST(DOM_ACTIVE AS INTEGER) AS dom,
         VEHICLE_YEAR,
-        CASE WHEN isfinite(FIRST_LISTED_PRICE) AND FIRST_LISTED_PRICE > 0
+        CASE WHEN isfinite(FIRST_LISTED_PRICE) AND FIRST_LISTED_PRICE >= {float(config['min_price'])}
+                  AND FIRST_LISTED_PRICE <= {float(config['max_price'])}
              THEN FIRST_LISTED_PRICE ELSE NULL END AS price
         FROM read_parquet({file_list})
         WHERE OPPORTUNITY_START_DATE IS NOT NULL AND STATUS_CHANGE_DATE IS NOT NULL
@@ -805,9 +1027,12 @@ def build_market_features(config):
       sold_last_30d         cars of the same state and body type sold in the last 30 days
                             that we already know about on d (a sale is known ~8 days later)
       market_days_supply    local_supply / (sold_last_30d / 30): days to sell the current supply
-      price_to_market       first listed price / median first listed price of the same make,
-                            model and model year sold in the same state in the 3 months before
-                            the listing month (whole US if fewer than 3 such cars)
+      price_to_market       first listed price / median first listed price of comparable cars sold
+                            in the 3 months before the listing month. Comparable = same make, model,
+                            model year and trim in the same state; if fewer than 3 such cars, the
+                            same trim in the whole US, then without trim in the state, then the US.
+                            (The trim of a sampled car is looked up in the full export by VIN,
+                            dealer site and start date, because the frozen sample has no TRIM.)
       dealer_sales_90d      cars this dealer (WEBSITE_ID) sold in those 3 months
       dealer_slow_rate_90d  share of those cars that took more than 60 days
 
@@ -852,9 +1077,19 @@ def build_market_features(config):
                      ROWS BETWEEN {lag + 30} PRECEDING AND {lag + 1} PRECEDING), 0) AS sold_last_30d
             FROM all_days""")
 
+        # trim of each sampled listing, from the same listing in the full export
+        con.sql("""CREATE TABLE clean_trim AS
+            SELECT c.row_id, coalesce(mode(m.TRIM), '__MISSING__') AS TRIM
+            FROM clean_labeled c
+            LEFT JOIN market m ON m.PSEUDO_VIN = c.PSEUDO_VIN AND m.WEBSITE_ID = c.WEBSITE_ID
+                 AND m.start_date = CAST(c.OPPORTUNITY_START_DATE AS DATE)
+            GROUP BY c.row_id""")
+
         # 2) market price and dealer history, one listing month at a time
-        con.sql("""CREATE TABLE month_features (row_id VARCHAR, state_price DOUBLE, state_n BIGINT,
-            us_price DOUBLE, us_n BIGINT, dealer_sales_90d BIGINT, dealer_slow_rate_90d DOUBLE)""")
+        con.sql("""CREATE TABLE month_features (row_id VARCHAR, TRIM VARCHAR,
+            state_trim_price DOUBLE, state_trim_n BIGINT, us_trim_price DOUBLE, us_trim_n BIGINT,
+            state_price DOUBLE, state_n BIGINT, us_price DOUBLE, us_n BIGINT,
+            dealer_sales_90d BIGINT, dealer_slow_rate_90d DOUBLE)""")
         months = con.sql("""SELECT DISTINCT CAST(date_trunc('month', OPPORTUNITY_START_DATE) AS DATE)
             FROM clean_labeled ORDER BY 1""").fetchall()
         for (month,) in months:
@@ -864,8 +1099,17 @@ def build_market_features(config):
                 AND sold_date >= DATE {m} - INTERVAL {months_back} MONTH - INTERVAL {lag} DAY"""
             con.sql(f"""INSERT INTO month_features
                 WITH listed AS (
-                    SELECT row_id, STATE, MAKE, MODEL, vehicle_year, WEBSITE_ID FROM clean_labeled
-                    WHERE CAST(date_trunc('month', OPPORTUNITY_START_DATE) AS DATE) = DATE {m}),
+                    SELECT c.row_id, c.STATE, c.MAKE, c.MODEL, c.vehicle_year, c.WEBSITE_ID, t.TRIM
+                    FROM clean_labeled c JOIN clean_trim t USING (row_id)
+                    WHERE CAST(date_trunc('month', c.OPPORTUNITY_START_DATE) AS DATE) = DATE {m}),
+                state_trim_prices AS (
+                    SELECT STATE, MAKE, MODEL, VEHICLE_YEAR AS vehicle_year, TRIM,
+                           median(price) AS state_trim_price, count(price) AS state_trim_n
+                    FROM market WHERE {known} AND TRIM <> '__MISSING__' GROUP BY ALL),
+                us_trim_prices AS (
+                    SELECT MAKE, MODEL, VEHICLE_YEAR AS vehicle_year, TRIM,
+                           median(price) AS us_trim_price, count(price) AS us_trim_n
+                    FROM market WHERE {known} AND TRIM <> '__MISSING__' GROUP BY ALL),
                 state_prices AS (
                     SELECT STATE, MAKE, MODEL, VEHICLE_YEAR AS vehicle_year,
                            median(price) AS state_price, count(price) AS state_n
@@ -878,9 +1122,12 @@ def build_market_features(config):
                     SELECT WEBSITE_ID, count(*) AS dealer_sales_90d,
                            avg(CAST(dom > 60 AS DOUBLE)) AS dealer_slow_rate_90d
                     FROM market WHERE {known} GROUP BY ALL)
-                SELECT l.row_id, s.state_price, s.state_n, u.us_price, u.us_n,
+                SELECT l.row_id, l.TRIM, st.state_trim_price, st.state_trim_n, ut.us_trim_price, ut.us_trim_n,
+                       s.state_price, s.state_n, u.us_price, u.us_n,
                        d.dealer_sales_90d, d.dealer_slow_rate_90d
                 FROM listed l
+                LEFT JOIN state_trim_prices st USING (STATE, MAKE, MODEL, vehicle_year, TRIM)
+                LEFT JOIN us_trim_prices ut USING (MAKE, MODEL, vehicle_year, TRIM)
                 LEFT JOIN state_prices s USING (STATE, MAKE, MODEL, vehicle_year)
                 LEFT JOIN us_prices u USING (MAKE, MODEL, vehicle_year)
                 LEFT JOIN dealers d USING (WEBSITE_ID)""")
@@ -889,10 +1136,15 @@ def build_market_features(config):
         days_supply = "CASE WHEN s.sold_last_30d > 0 THEN s.local_supply / (s.sold_last_30d / 30.0) END"
         out_path = output / "market_features.parquet"
         con.sql(f"""SELECT c.row_id,
-            CASE WHEN f.state_n >= {min_n} THEN c.first_listed_price / f.state_price
+            CASE WHEN f.state_trim_n >= {min_n} THEN c.first_listed_price / f.state_trim_price
+                 WHEN f.us_trim_n >= {min_n} THEN c.first_listed_price / f.us_trim_price
+                 WHEN f.state_n >= {min_n} THEN c.first_listed_price / f.state_price
                  WHEN f.us_n >= {min_n} THEN c.first_listed_price / f.us_price END AS price_to_market,
-            CASE WHEN f.state_n >= {min_n} THEN 'state'
+            CASE WHEN f.state_trim_n >= {min_n} THEN 'state_trim'
+                 WHEN f.us_trim_n >= {min_n} THEN 'us_trim'
+                 WHEN f.state_n >= {min_n} THEN 'state'
                  WHEN f.us_n >= {min_n} THEN 'us' ELSE 'none' END AS price_compared_with,
+            f.TRIM AS listing_trim,
             s.local_supply, s.sold_last_30d,
             {days_supply} AS market_days_supply,
             ln(1 + s.local_supply) AS log_local_supply,
@@ -903,11 +1155,15 @@ def build_market_features(config):
             FROM clean_labeled c
             LEFT JOIN month_features f USING (row_id)
             LEFT JOIN supply s ON s.STATE = c.STATE AND s.BODY_TYPE = c.BODY_TYPE
-                 AND s.day = CAST(c.OPPORTUNITY_START_DATE AS DATE)""").write_parquet(
+                 AND s.day = CAST(c.OPPORTUNITY_START_DATE AS DATE)
+            ORDER BY c.row_id""").write_parquet(
             str(out_path), compression="zstd"
         )
         summary = con.read_parquet(str(out_path)).aggregate(
             """count(*) AS rows,
+            avg(CAST(listing_trim = '__MISSING__' AS DOUBLE)) AS share_trim_missing,
+            avg(CAST(price_compared_with = 'state_trim' AS DOUBLE)) AS share_compared_with_state_trim,
+            avg(CAST(price_compared_with = 'us_trim' AS DOUBLE)) AS share_compared_with_us_trim,
             avg(CAST(price_compared_with = 'state' AS DOUBLE)) AS share_compared_with_state,
             avg(CAST(price_compared_with = 'us' AS DOUBLE)) AS share_compared_with_us,
             avg(CAST(price_to_market IS NULL AS DOUBLE)) AS missing_price_to_market,
@@ -969,13 +1225,40 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Long steps that only need to run once.")
-    parser.add_argument("step", choices=["market", "inventory-check"])
+    parser.add_argument("step", choices=["market", "inventory-check", "rebuild", "status", "release"])
     parser.add_argument("--day", default="2024-06-12", help="day for inventory-check (YYYY-MM-DD)")
+    parser.add_argument("--release-id", help="name of the new data release (for the release step)")
+    parser.add_argument("--change", action="append", default=[],
+                        help="one change since the previous release (repeat for several)")
     args = parser.parse_args()
     config = settings(Path(__file__).resolve().parents[1])
+    if args.step == "release":
+        if not args.release_id:
+            parser.error("release needs --release-id")
+        try:
+            release = write_release(config, args.release_id, args.change)
+        except ValueError as error:
+            raise SystemExit(f"Stopped: {error}")
+        print(f"Wrote data/release.json: {release['release_id']}, {len(release['files'])} files, "
+              f"{release['total_data_bytes'] / 1e6:.1f} MB")
+        return
+    if args.step == "status":
+        status = release_status(config)
+        print("Processed files are current." if status["current"] else "Processed files are NOT current:")
+        for problem in status["problems"]:
+            print(" -", problem)
+        raise SystemExit(0 if status["current"] else 1)
     try:
         source_manifest = sample_source(config)
-        if args.step == "market":
+        if args.step == "rebuild":
+            # offline: clean the frozen sample again and remake the splits
+            # (needs market_features.parquet; it is not rebuilt here)
+            clean_listings(config, source_manifest)
+            report = make_splits(config, source_manifest)
+            print(json.dumps({k: report[k] for k in ("split_summary", "VIN_overlap_rows_removed",
+                                                     "price_to_market_outlier_rows", "files")},
+                             indent=2, default=str))
+        elif args.step == "market":
             # same cleaning as notebook 01, so the row ids match
             clean_listings(config, source_manifest)
             snapshot = date.fromisoformat(source_manifest["snapshot_status_date"])

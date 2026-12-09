@@ -48,7 +48,7 @@ Don't put your key anywhere except `.env` (it is in `.gitignore`).
 
 ### 3. Build the market features (once, in the terminal)
 
-The market and dealer features need the **full** Auto Sales export, not only our 0.5% sample. With only the sample, most "same state + same model in the last 3 months" groups have 0 to 2 cars. This step needs the API key and reads about 18.5 GB (only 10 columns), so the first run is slow. Finished months are saved in `data/cache/auto_sales_market/` and reused.
+The market and dealer features need the **full** Auto Sales export, not only our 0.5% sample. With only the sample, most "same state + same model in the last 3 months" groups have 0 to 2 cars. This step needs the API key (with "downloader" access to the Dewey project). The export is 18.5 GB, but only 12 columns are read (including `TRIM` and `PSEUDO_VIN` to compare the same trim), so the download is about 3.7 GB and took about 6 minutes, and building the features about 7 minutes. If the cache was made with other columns, all months are downloaded again. Finished months are saved in `data/cache/auto_sales_market/` and reused.
 
 ```bash
 python scripts/auto_sales_pipeline.py market
@@ -65,6 +65,19 @@ If you only cloned our data repo, you can skip this step. `market_features.parqu
 ### 4. Run the notebooks
 
 Run `01_data_preparation.ipynb` first, then `02_models.ipynb`. In VS Code or Jupyter, pick the `.venv/bin/python` kernel, click **Run All**, then save.
+
+Notebook 01 only **reads and checks** the processed files by default: they must match the settings in `settings()` and the checksums in `cleaning_report.json`. It does not rewrite anything in `data/`. If you change a setting (dates, price bounds, ...), remake the files once, offline (a few seconds, `market_features.parquet` is not touched):
+
+```bash
+python scripts/auto_sales_pipeline.py status    # are the processed files current?
+python scripts/auto_sales_pipeline.py rebuild   # remake clean_labeled.parquet and the splits
+```
+
+(or set `REBUILD = True` in notebook 01). A rebuild with the same settings gives byte-identical files, so teammates can compare checksums. Commit a rebuild to the data repo as a new release, so everyone uses the same files. First write `data/release.json` from the files on disk (it refuses if the files are out of date):
+
+```bash
+python scripts/auto_sales_pipeline.py release --release-id auto_sales_2020_onward_2026-11-13_v3 --change "what changed"
+```
 
 For JupyterLab in the browser:
 
@@ -90,7 +103,7 @@ Source: **MarketCheck Auto Sales Data** from Dewey. Each row is one sale (Market
 | Country | US only (`COUNTRY = 'US'`) |
 | Listing start date | on or after Jan 1, 2020 (`OPPORTUNITY_START_DATE >= '2020-01-01'`) |
 
-The date filter is on the listing start, not the sale date. In cleaning we keep used cars and set `target = 1` when `DOM_ACTIVE > 60`, else `0`. Rows with a bad duration or two different labels for the same listing are dropped. `STATE` had some full names and junk values in about 0.3% of rows, which we changed to 2-letter codes.
+The date filter is on the listing start, not the sale date. In cleaning we keep used cars and set `target = 1` when `DOM_ACTIVE > 60`, else `0`. Rows with a bad duration or two different labels for the same listing are dropped. `STATE` had some full names and junk values in about 0.3% of rows, which we changed to 2-letter codes. A first listed price below $1,000 or above $2,000,000 is treated as missing, and so are both price features when the price is less than 1/4 or more than 4 times the market price of the same car (for example $99,999 placeholders).
 
 What some columns mean (from the provider's data dictionary, `MC_Compass_Academic_Data_Feed_Dictionary_Support.xlsx`):
 
@@ -105,11 +118,13 @@ Models use at most 200,000 train rows, 50,000 validation rows and 50,000 test ro
 
 | Split | Listings from | Label must be known before |
 | --- | --- | --- |
-| Train | Jan 2020 to Oct 2023 | Jan 2024 |
+| Train | Jul 2020 to Oct 2023 | Jan 2024 |
 | Validation | Jan to Oct 2024 | Jan 2025 |
 | Test | Jan to Dec 2025 | end of our data |
 
-A label is known at listing date + 61 days + 8 days of lag (on day 61 we know if the car is still unsold). A VIN is only in one split. All preprocessing is inside scikit-learn `Pipeline`s, so it is fit on training data only. Hyperparameters and thresholds are picked on validation (the price-to-market rule threshold is picked on training, like in our proposal).
+Training starts in July 2020, not January: our export only has listings from 2020 on, so in the first months of 2020 the market and dealer features have no history (in Jan 2020 all dealer features are missing, and until about June the dealer slow rate is close to 0). Notebook 01 shows this by month.
+
+A label is known at listing date + 61 days + 8 days of lag (on day 61 we know if the car is still unsold). A VIN is only in one split. All preprocessing is inside scikit-learn `Pipeline`s, so it is fit on training data only. Hyperparameters (for LightGBM also the number of trees) and thresholds are picked on validation (the price-to-market rule threshold is picked on training, like in our proposal). Test results get 95% confidence intervals from a bootstrap over dealers.
 
 **Limit:** the Sales file only has cars that sold, so our results are only about cars that were sold in the end. Cars that never sold are not in the data.
 
@@ -121,10 +136,10 @@ All paths are from the project folder. Cloning our private data repo into `data/
 | --- | --- |
 | `data/metadata/` | API reports (`python scripts/inspect_dewey_api.py --schema`) |
 | `data/cache/auto_sales_2020_onward/` | the monthly sample files and their manifest (~38 MB) |
-| `data/cache/auto_sales_market/` | monthly files with 10 columns of the full export, only for the market features. Big, keep it on your computer, don't push it to GitHub. |
+| `data/cache/auto_sales_market/` | monthly files with 12 columns of the full export (about 3.7 GB), only for the market features. Keep it on your computer, don't push it to GitHub. |
 | `data/processed/chloe_2020_onward/` | `clean_labeled.parquet`, `market_features.parquet`, `train/validation/test.parquet`, `split_assignments.parquet`, `cleaning_report.json`, `market_features_report.json`, and `inventory_supply_check.csv` if you ran the check |
 | `data/release.json` | list of the shared data files with SHA-256 checksums |
-| `artifacts/chloe_2020_onward/` | `metrics_all_models.csv`, `validation_search.csv`, `ablation_market_features.csv`, `final_model.joblib`, `run_status.json` and the `.png` figures |
+| `artifacts/chloe_2020_onward/` | `metrics_all_models.csv`, `validation_search.csv`, `ablation_market_features.csv`, `bootstrap_ci.csv`, `bootstrap_differences.csv`, `errors_by_group.csv`, `final_model.joblib`, `run_status.json` and the `.png` figures |
 
 When teammates compare models, use the same data files and splits. The model features are in `FEATURES` in `scripts/auto_sales_pipeline.py` (also `feature_columns` in `cleaning_report.json`). The tables also keep the outcome and ID columns so we can check things, but they are not features.
 
