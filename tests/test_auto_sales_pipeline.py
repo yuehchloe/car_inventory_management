@@ -1,4 +1,4 @@
-"""Regression checks for acquisition, cleaning, splitting, and model fitting."""
+"""Regression checks for acquisition, cleaning, market features and splitting."""
 
 from datetime import date, timedelta
 from contextlib import contextmanager
@@ -82,7 +82,8 @@ class CleaningTests(unittest.TestCase):
             add('train-positive','2024-06-01',90)
             add('conflicting','2022-01-01',60)
             add('conflicting','2022-01-01',61)
-            add('late-label','2023-10-01',150)
+            add('late-label','2023-10-28',150)
+            add('slow-known-by-day-61','2023-10-01',150)
             add('immature','2026-11-20',5)
             add('missing-duration','2022-01-01',None)
             add('negative-duration','2022-01-01',-1)
@@ -94,7 +95,13 @@ class CleaningTests(unittest.TestCase):
                 con.sql('SELECT * FROM fixture').write_parquet(str(cache/'sample.parquet'))
             manifest={'complete':True,'snapshot_status_date':'2026-11-30',
                       'months':{'fixture':{'file':'sample.parquet'}}}
-            report = wf.clean_and_split(config,manifest)
+            wf.clean_listings(config,manifest)
+            # no market cache in this test: empty market features, only the split rules are checked
+            with duckdb.connect() as con:
+                ids=con.read_parquet(str(Path(config['processed_dir'])/'clean_labeled.parquet')).select('row_id')
+                ids.select('row_id, ' + ', '.join(f'CAST(NULL AS DOUBLE) AS {c}' for c in wf.MARKET_FEATURES + wf.DEALER_FEATURES)).write_parquet(
+                    str(Path(config['processed_dir'])/'market_features.parquet'))
+            report = wf.make_splits(config,manifest)
             with duckdb.connect() as con:
                 clean=con.read_parquet(str(Path(config['processed_dir'])/'clean_labeled.parquet')).df()
                 train=con.read_parquet(str(Path(config['processed_dir'])/'train.parquet')).df()
@@ -106,6 +113,7 @@ class CleaningTests(unittest.TestCase):
             self.assertTrue(pd.isna(clean.loc[(clean.PSEUDO_VIN=='train-positive') & (clean.listing_year==2022),'log_first_price']).all())
             self.assertNotIn('conflicting',set(clean.PSEUDO_VIN))
             self.assertNotIn('late-label',set(train.PSEUDO_VIN))
+            self.assertIn('slow-known-by-day-61',set(train.PSEUDO_VIN))
             self.assertNotIn('train-positive',set(validation.PSEUDO_VIN))
             self.assertEqual(set(train.target),{0,1})
             self.assertEqual(set(validation.target),{0,1})
@@ -114,47 +122,60 @@ class CleaningTests(unittest.TestCase):
             for invalid in ('immature','missing-duration','negative-duration','future-start','no-site','new-car'):
                 self.assertNotIn(invalid,set(clean.PSEUDO_VIN))
             self.assertEqual(sum(s['rows_removed'] for s in report['cleaning_audit']),len(rows)-len(clean))
+            self.assertTrue(set(wf.MARKET_FEATURES).issubset(train.columns))
 
 
-class ModelTests(unittest.TestCase):
-    def test_train_only_transforms_and_saved_predictions(self):
-        import joblib
+class MarketFeatureTests(unittest.TestCase):
+    def test_market_features_only_use_past_information(self):
         with TemporaryDirectory() as directory:
             config=wf.settings(directory)
-            rng=np.random.default_rng(42)
-            frames={}
-            for split,n,year in [('train',240,2022),('validation',100,2024),('test',100,2025)]:
-                price=rng.normal(10,1,n)
-                age=rng.integers(1,15,n).astype(float)
-                month=rng.integers(1,13,n)
-                target=(price+age/10+rng.normal(0,0.2,n)>10.7).astype(int)
-                frame=pd.DataFrame({
-                    'row_id':[f'{split}-{i}' for i in range(n)],
-                    'PSEUDO_VIN':[f'{split}-vin-{i}' for i in range(n)],
-                    'OPPORTUNITY_START_DATE':pd.to_datetime([f'{year}-02-01']*n),
-                    'label_available_date':pd.to_datetime([f'{year}-06-01']*n),
-                    'target':target,'log_first_price':price,'vehicle_age':age,
-                    'listing_year':np.repeat(float(year),n),'listing_month':month.astype(str),
-                    'month_sin':np.sin(2*np.pi*month/12),'month_cos':np.cos(2*np.pi*month/12),
-                })
-                for name in wf.CATEGORICAL:
-                    frame[name]=np.where(age>7,'OLDER','NEWER')
-                if split!='train':
-                    frame.loc[:5,'MAKE']='UNSEEN_IN_TRAIN'
-                frame.loc[0,'log_first_price']=np.nan
-                frames[split]=frame
-            results=wf.train_models(frames,config,progress=lambda *a,**k:None)
-            self.assertEqual(len(results['search']),9)
-            self.assertEqual(len(results['metrics']),8)
-            for family in ('logistic_regression','bernoulli_naive_bayes'):
-                p=results['probabilities'][family]['test']
-                self.assertTrue(np.all((p>=0)&(p<=1)))
-                stored=joblib.load(Path(config['artifact_dir'])/f'{family}.joblib')
-                np.testing.assert_allclose(stored.predict_proba(frames['test'][wf.FEATURES])[:,1],p)
-                encoder=stored.named_steps['preprocess'].named_transformers_['category']
-                self.assertNotIn('UNSEEN_IN_TRAIN',encoder.categories_[0])
-            self.assertTrue(Path(config['artifact_dir'],'metrics.csv').is_file())
-            self.assertEqual(len(wf.plot_results(results,config)),3)
+            listing_day=date(2024,5,15)
+            def car(start,sold,price=30000.0,dealer='A',model='ESCAPE'):
+                start,sold=date.fromisoformat(start),date.fromisoformat(sold)
+                return dict(WEBSITE_ID=dealer,OPPORTUNITY_START_DATE=start,STATUS_CHANGE_DATE=sold,
+                            DOM_ACTIVE=float((sold-start).days),VEHICLE_YEAR=2020.0,FIRST_LISTED_PRICE=price,
+                            MAKE='Ford',MODEL=model,STATE='MI',BODY_TYPE='SUV')
+            market=[
+                car('2024-05-01','2024-06-01',dealer='B'),           # still for sale on May 15 -> supply
+                car('2024-04-01','2024-05-10',99999.0),              # gone; sale not known yet
+                car('2024-03-01','2024-05-01',99999.0),              # sold in last 30 known days, but not before May
+                car('2024-05-15','2024-07-01',dealer='B'),           # listed the same day -> not counted
+                car('2024-04-20','2024-05-15',dealer='B'),           # gone on May 15
+                car('2024-01-01','2024-04-06',20000.0),              # comparable, outside 30-day window
+                car('2024-01-01','2024-04-07',24000.0),              # comparable, inside 30-day window
+                car('2024-01-15','2024-02-10',18000.0),              # comparable, fast sale
+                car('2023-11-01','2024-01-20',99999.0),              # too old for the 3-month window
+            ]
+            cache=Path(config['market_cache_dir']); cache.mkdir(parents=True)
+            processed=Path(config['processed_dir']); processed.mkdir(parents=True)
+            clean=pd.DataFrame([dict(row_id='target-car',OPPORTUNITY_START_DATE=listing_day,STATE='MI',BODY_TYPE='SUV',
+                                     MAKE='FORD',MODEL='ESCAPE',vehicle_year=2020.0,WEBSITE_ID='A',first_listed_price=22000.0)])
+            with duckdb.connect() as con:
+                con.register('market_rows',pd.DataFrame(market))
+                con.sql('SELECT * FROM market_rows').write_parquet(str(cache/'market_2024-05.parquet'))
+                con.register('clean_rows',clean)
+                con.sql('SELECT * FROM clean_rows').write_parquet(str(processed/'clean_labeled.parquet'))
+            wf.build_market_features(config)
+            with duckdb.connect() as con:
+                row=con.read_parquet(str(processed/'market_features.parquet')).df().iloc[0]
+            self.assertEqual(row.local_supply,1)
+            self.assertEqual(row.sold_last_30d,2)
+            self.assertAlmostEqual(row.market_days_supply,15.0)
+            self.assertEqual(row.price_compared_with,'state')
+            self.assertAlmostEqual(row.price_to_market,22000/20000)
+            self.assertEqual(row.dealer_sales_90d,3)
+            self.assertAlmostEqual(row.dealer_slow_rate_90d,2/3)
+
+
+class MetricTests(unittest.TestCase):
+    def test_threshold_and_scores(self):
+        y=np.array([0,0,1,1,0,1,0,0,0,1])
+        prob=np.array([.1,.2,.8,.7,.3,.9,.25,.2,.1,.35])
+        threshold=wf.best_f1_threshold(y,prob)
+        scores=wf.score_predictions(y,prob,threshold)
+        self.assertEqual(scores['f1'],1.0)
+        self.assertEqual(scores['precision_at_top_10pct'],1.0)
+        self.assertTrue(0<=scores['brier_score']<=1)
 
 
 if __name__=='__main__':
